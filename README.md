@@ -16,6 +16,7 @@ Node.js, no dependencies, runs in Docker.
 |--------------------------|------------------------------------------------------------------|
 | `GET /api/next?count=12` | `{ "album": "Guido", "photos": [{ "id": "…", "url": "photo/…" }] }`. `url` is relative to the service. `count` is 1–50. |
 | `GET /photo/<id>`        | Immich's preview rendition of the photo (about 1440 px, JPEG or WebP). Only photos from the album. |
+| `GET /api/info/<id>`     | Details for the toolbar's photo panel: `{ "date": "2020-05-25T18:05:43", "folder": "2020/2020-05 overig", "fileName", "place", "camera", "people": [], "description", "favorite" }`. `date` is local time where the photo was taken; `folder` is relative to the folder all album photos share. Missing values are `null`. |
 | `GET /health`            | `{ "album", "images", "refreshedAt", "error" }`; HTTP 503 until the album has been read. |
 
 The album is re-read every `REFRESH_MINUTES`, so new photos show up without a restart.
