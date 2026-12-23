@@ -15,6 +15,11 @@ services:
       IMMICH_ALBUM: ${IMMICH_ALBUM:-Guido}
       REFRESH_MINUTES: ${REFRESH_MINUTES:-60}
       NODE_TLS_REJECT_UNAUTHORIZED: ${NODE_TLS_REJECT_UNAUTHORIZED:-1}
+      WIFI_ALLOW: ${WIFI_ALLOW:-192.168.2.0/24}
+    volumes:
+      # Guest Wi-Fi export from wifi-portal (qr.png + wifi.json). The folder, not the files,
+      # so the exporter's atomic renames show up in the container.
+      - ${WIFI_HOST_DIR:?set WIFI_HOST_DIR in .env}:/wifi:ro
     logging:
       driver: json-file
       options:

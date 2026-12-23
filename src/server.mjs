@@ -9,8 +9,14 @@
 //   GET /api/info/<id>       -> { date, folder, fileName, place, camera, people, description, favorite }
 //   GET /health              -> { album, images, refreshedAt, error }
 //
+// Guest Wi-Fi code, home LAN only (WIFI_ALLOW, default 192.168.2.0/24):
+//   GET /wifi                -> full-screen page with the QR code, SSID and password (NL/EN)
+//   GET /api/wifi            -> wifi.json as exported by wifi-portal
+//   GET /wifi/qr.png         -> qr.png as exported by wifi-portal
+//
 // Settings come from the environment, see .env.example.
 import http from 'node:http';
+import { readFile } from 'node:fs/promises';
 import { Readable } from 'node:stream';
 
 const env = process.env;
@@ -21,6 +27,8 @@ const LISTEN_PORT = Number(env.LISTEN_PORT) || 8080;
 const REFRESH_MS = (Number(env.REFRESH_MINUTES) || 60) * 60_000;
 const MAX_COUNT = 50;
 const INFO_CACHE = 500;
+const WIFI_DIR = (env.WIFI_DIR || '/wifi').replace(/\/+$/, '');
+const WIFI_ALLOW = (env.WIFI_ALLOW || '192.168.2.0/24').split(',').map(s => s.trim()).filter(Boolean);
 
 if (!IMMICH_URL || !API_KEY) {
   console.error('IMMICH_URL and IMMICH_API_KEY must be set (see .env.example)');
@@ -191,6 +199,120 @@ async function info(res, id) {
   send(res, 200, out);
 }
 
+// ---------- guest Wi-Fi ----------
+//
+// wifi-portal exports qr.png and then wifi.json (each written to a temp name and renamed),
+// so whenever wifi.json shows a new version, qr.png already matches it. Both are read
+// fresh on every request: no cache that could go stale after the monthly rotation.
+
+const ipv4 = s => s.split('.').reduce((n, x) => n * 256 + Number(x), 0);
+
+/** True when the client's address is in one of the WIFI_ALLOW ranges (IPv4 CIDR). */
+function onHomeLan(req) {
+  const ip = (req.socket.remoteAddress || '').replace(/^::ffff:/, '');
+  if (!/^\d+\.\d+\.\d+\.\d+$/.test(ip)) return false;
+  return WIFI_ALLOW.some(cidr => {
+    const [net, bits = '32'] = cidr.split('/');
+    const size = 2 ** (32 - Number(bits));
+    return Math.floor(ipv4(ip) / size) === Math.floor(ipv4(net) / size);
+  });
+}
+
+async function wifiInfo() {
+  const w = JSON.parse(await readFile(`${WIFI_DIR}/wifi.json`, 'utf8'));
+  if (!w.ssid || !w.password || !w.payload || !Number.isFinite(w.version)) throw new Error('wifi.json is incomplete');
+  return {
+    ssid: String(w.ssid), password: String(w.password), payload: String(w.payload),
+    version: w.version, rotated_at: w.rotated_at ?? null, sample: !!w.sample,
+  };
+}
+
+async function wifiApi(res) {
+  try {
+    send(res, 200, await wifiInfo());
+  } catch (e) {
+    console.warn(`wifi: ${e.message}`);
+    send(res, 503, { error: 'Guest Wi-Fi code not available' });
+  }
+}
+
+async function wifiQr(res) {
+  let png;
+  try { png = await readFile(`${WIFI_DIR}/qr.png`); } catch { return send(res, 503, { error: 'No QR code yet' }); }
+  res.writeHead(200, { 'content-type': 'image/png', 'content-length': png.length, 'cache-control': 'no-store' });
+  res.end(png);
+}
+
+// 1280x800 frame: QR code square on the left (filling the height), text on the right.
+// The page polls /api/wifi and swaps in the new QR code when the version changes.
+const WIFI_PAGE = `<!DOCTYPE html>
+<html lang="nl"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Gasten-wifi</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #10141a; color: #eef2f6;
+    font-family: Roboto, "Helvetica Neue", Arial, sans-serif; overflow: hidden;
+    font-variant-ligatures: none; }
+  main { display: flex; align-items: center; height: 100%; gap: 5vh; padding: 0 5vh; box-sizing: border-box; }
+  .qr { flex: none; width: 88vh; height: 88vh; background: #fff; border-radius: 2vh;
+    display: flex; align-items: center; justify-content: center; }
+  .qr img { width: 100%; height: 100%; image-rendering: pixelated; border-radius: 2vh; }
+  .text { flex: 1; min-width: 0; }
+  h1 { font-size: 5.2vh; font-weight: 500; margin: 0 0 .3em; line-height: 1.2; }
+  h1 .en, .label .en { color: #8b98a8; font-weight: 400; }
+  .hint { font-size: 2.8vh; color: #b5c0cc; margin: 0 0 5vh; line-height: 1.4; }
+  .label { font-size: 2.4vh; text-transform: uppercase; letter-spacing: .08em; color: #b5c0cc; margin-bottom: .4em; }
+  .value { font-size: 5.4vh; font-weight: 500; margin-bottom: 4.5vh; overflow-wrap: anywhere;
+    font-family: "Roboto Mono", "DejaVu Sans Mono", monospace; }
+  .sample { display: inline-block; font-size: 2.2vh; padding: .3em .8em; border-radius: 1em;
+    background: #6b4b00; color: #ffd98a; margin-bottom: 3vh; }
+  .missing { font-size: 3.4vh; color: #b5c0cc; text-align: center; width: 100%; line-height: 1.5; }
+  [hidden] { display: none !important; }
+</style></head>
+<body>
+<main id="code" hidden>
+  <div class="qr"><img id="qr" alt=""></div>
+  <div class="text">
+    <h1>Gasten-wifi<br><span class="en">Guest Wi-Fi</span></h1>
+    <p class="hint">Scan de code met je telefooncamera.<br>Scan the code with your phone's camera.</p>
+    <div id="sample" class="sample" hidden>Voorbeeld &middot; sample</div>
+    <div class="label">Netwerk <span class="en">/ Network</span></div>
+    <div class="value" id="ssid"></div>
+    <div class="label">Wachtwoord <span class="en">/ Password</span></div>
+    <div class="value" id="password"></div>
+  </div>
+</main>
+<main id="missing"><p class="missing">De wifi-code is nog niet beschikbaar.<br>The Wi-Fi code is not available yet.</p></main>
+<script>
+  var version = null;
+  function show(w) {
+    if (w.version !== version) {
+      version = w.version;
+      document.getElementById('qr').src = 'wifi/qr.png?v=' + encodeURIComponent(w.version);
+    }
+    document.getElementById('ssid').textContent = w.ssid;
+    document.getElementById('password').textContent = w.password;
+    document.getElementById('sample').hidden = !w.sample;
+    document.getElementById('code').hidden = false;
+    document.getElementById('missing').hidden = true;
+  }
+  function poll() {
+    var x = new XMLHttpRequest();
+    x.open('GET', 'api/wifi?t=' + Date.now());
+    x.timeout = 10000;
+    x.onload = function () { if (x.status === 200) { try { show(JSON.parse(x.responseText)); } catch (e) {} } };
+    x.send();
+  }
+  poll();
+  setInterval(poll, 15000);
+</script>
+</body></html>`;
+
+function wifiPage(res) {
+  res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' });
+  res.end(WIFI_PAGE);
+}
+
 // ---------- HTTP ----------
 
 function send(res, status, body) {
@@ -237,6 +359,16 @@ const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, 'http://localhost');
   try {
     if (req.method !== 'GET') return send(res, 405, { error: 'GET only' });
+    if (['/wifi', '/api/wifi', '/wifi/qr.png'].includes(url.pathname)) {
+      // The password opens the guest network: home LAN only (not the camera VLAN, not a proxy).
+      if (!onHomeLan(req)) {
+        console.warn(`wifi: refused ${req.socket.remoteAddress} ${url.pathname}`);
+        return send(res, 403, { error: 'Home network only' });
+      }
+      if (url.pathname === '/wifi') return wifiPage(res);
+      if (url.pathname === '/api/wifi') return await wifiApi(res);
+      return await wifiQr(res);
+    }
     if (url.pathname === '/api/next') return await next(res, url);
     const m = url.pathname.match(/^\/photo\/([^/]+)$/);
     if (m) return await photo(res, m[1]);
